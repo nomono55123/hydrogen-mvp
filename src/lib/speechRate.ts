@@ -8,6 +8,19 @@ export const DEFAULT_ZH_SPEECH_RATE = 1.5;
 
 export const EN_SPEECH_RATE_STORAGE_KEY = 'hydrogen_rate_en_v1';
 export const ZH_SPEECH_RATE_STORAGE_KEY = 'hydrogen_rate_zh_v1';
+export const PAUSE_GAP_STORAGE_KEY = 'hydrogen_pause_gap_v1';
+export const DEFAULT_PAUSE_GAP = 0.9;
+
+export function normalizePauseGap(val: unknown): number {
+  const num =
+    typeof val === 'number'
+      ? val
+      : typeof val === 'string' && val.trim().length > 0
+      ? Number(val)
+      : NaN;
+  if (!Number.isFinite(num)) return DEFAULT_PAUSE_GAP;
+  return Math.min(4.0, Math.max(0.2, Math.round(num * 10) / 10));
+}
 
 export type LoopMode = 'off' | 'article' | 'single';
 

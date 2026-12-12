@@ -1,7 +1,7 @@
 export const VOICE_PREF_AUTO = 'auto';
 export const VOICE_PREF_SYSTEM = 'system';
-export const DEFAULT_EN_VOICE_ROLE = 'en_us_female';
-export const DEFAULT_ZH_VOICE_ROLE = 'zh_tw_female';
+export const DEFAULT_EN_VOICE_ROLE = 'en_gb_male';
+export const DEFAULT_ZH_VOICE_ROLE = 'zh_tw_male';
 export const VOICE_STORAGE_KEY_EN = 'hydrogen_voice_en_v1';
 export const VOICE_STORAGE_KEY_ZH = 'hydrogen_voice_zh_v1';
 export const VOICE_ENGINE_STORAGE_KEY = 'hydrogen_voice_engine_v1';
@@ -617,7 +617,7 @@ const VALID_ZH_ROLE_IDS = new Set<string>(CURATED_ZH_ROLES.map((r) => r.id));
 
 /**
  * 將設定偏好正規化為新版精簡選項 ID（或 'system'）：
- * - 舊版 'auto' 或空值 → 'en_us_female' / 'zh_tw_female'
+ * - 舊版 'auto' 或空值 → 'en_gb_male' / 'zh_tw_male'
  * - 舊版存下來的 voiceURI/name → 盡量對應到對應角色，否則回到預設角色
  * - 若指定的角色在本機未安裝（且清單已載入），UI 下拉選單可安全退回已安裝角色或 'system'
  */

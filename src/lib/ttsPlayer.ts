@@ -6,13 +6,106 @@
 // - 單次請求 4.5s 超時 + 連續失敗 2 次開啟 60s 熔斷冷卻（自動無痛切換本機語音）
 
 import { formatEdgeRatePercent, sanitizeTtsText } from './edgeTts.ts';
-import { buildKeepAliveWavDataUrl, prependMp3SilenceToBlob } from './mp3PreRoll.ts';
+import {
+  BILINGUAL_INTRA_GAP_MS,
+  buildKeepAliveWavDataUrl,
+  prependMp3SilenceToBlob,
+  stitchEdgeMp3BlobsWithSilence,
+} from './mp3PreRoll.ts';
 import { registerAudioChannelPrimer } from './speechWarmup.ts';
 
-export const TTS_REQUEST_TIMEOUT_MS = 4500;
+export const TTS_REQUEST_TIMEOUT_MS = 10_000;
 export const TTS_FAILURE_THRESHOLD = 2;
 export const TTS_COOLDOWN_MS = 60_000;
 export const TTS_CLIENT_CACHE_MAX = 80;
+
+export type TtsFetchPriority = 'high' | 'low';
+
+export class TtsFetchQueue {
+  private readonly maxConcurrent: number;
+  private activeCount = 0;
+  private readonly highQueue: Array<() => void> = [];
+  private readonly lowQueue: Array<() => void> = [];
+
+  constructor(maxConcurrent = 1) {
+    this.maxConcurrent = Math.max(1, maxConcurrent);
+  }
+
+  enqueue<T>(
+    priority: TtsFetchPriority,
+    task: () => Promise<T>,
+    signal?: AbortSignal
+  ): Promise<T> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    if (this.activeCount < this.maxConcurrent) {
+      this.activeCount += 1;
+      return Promise.resolve()
+        .then(task)
+        .finally(() => {
+          this.activeCount -= 1;
+          this.drain();
+        });
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      let started = false;
+      const entry = () => {
+        if (started) return;
+        started = true;
+        signal?.removeEventListener('abort', onAbort);
+        if (signal?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          this.drain();
+          return;
+        }
+        this.activeCount += 1;
+        Promise.resolve()
+          .then(task)
+          .then(
+            (val) => {
+              this.activeCount -= 1;
+              this.drain();
+              resolve(val);
+            },
+            (err) => {
+              this.activeCount -= 1;
+              this.drain();
+              reject(err);
+            }
+          );
+      };
+
+      const onAbort = () => {
+        if (started) return;
+        started = true;
+        const removeFrom = (q: Array<() => void>) => {
+          const idx = q.indexOf(entry);
+          if (idx >= 0) q.splice(idx, 1);
+        };
+        removeFrom(this.highQueue);
+        removeFrom(this.lowQueue);
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (priority === 'high') {
+        this.highQueue.push(entry);
+      } else {
+        this.lowQueue.push(entry);
+      }
+    });
+  }
+
+  private drain(): void {
+    while (this.activeCount < this.maxConcurrent) {
+      const next = this.highQueue.shift() ?? this.lowQueue.shift();
+      if (!next) break;
+      next();
+    }
+  }
+}
 
 export class TtsCircuitBreaker {
   private consecutiveFailures = 0;
@@ -166,6 +259,7 @@ export function buildTtsCacheKey(text: string, voice: string, rate: number): str
 const clientCache = new TtsBlobLruCache(TTS_CLIENT_CACHE_MAX);
 const inFlightFetches = new Map<string, Promise<Blob>>();
 const defaultBreaker = new TtsCircuitBreaker();
+const defaultFetchQueue = new TtsFetchQueue(1);
 
 let sharedAudioEl: AudioElementLike | null = null;
 let sharedAudioUnlocked = false;
@@ -375,91 +469,157 @@ export class TtsFetchError extends Error {
   }
 }
 
-export async function fetchEdgeTtsBlob(options: {
+export interface MultiTtsSegmentSpec {
   text: string;
   voice: string;
   rate: number;
-  fetchImpl?: typeof fetch;
-  cache?: TtsBlobLruCache;
-  breaker?: TtsCircuitBreaker;
-  inFlightMap?: Map<string, Promise<Blob>>;
-  timeoutMs?: number;
-  nowMs?: number;
-  signal?: AbortSignal;
-}): Promise<{ blob: Blob; fromCache: boolean }> {
-  const cleanText = sanitizeTtsText(options.text);
-  if (!cleanText) {
-    throw new TtsFetchError('Empty TTS text', false);
+}
+
+function clampMultiGapMs(rawGapMs?: number): number {
+  if (typeof rawGapMs !== 'number' || !Number.isFinite(rawGapMs)) {
+    return BILINGUAL_INTRA_GAP_MS;
   }
+  return Math.max(0, Math.min(2000, Math.round(rawGapMs)));
+}
 
-  const cache = options.cache ?? clientCache;
-  const breaker = options.breaker ?? defaultBreaker;
-  const inFlight = options.inFlightMap ?? inFlightFetches;
-  const nowMs = options.nowMs ?? Date.now();
-  const key = buildTtsCacheKey(cleanText, options.voice, options.rate);
+export function buildMultiTtsCacheKey(
+  segments: readonly MultiTtsSegmentSpec[],
+  gapMs = BILINGUAL_INTRA_GAP_MS
+): string {
+  const valid = segments
+    .map((s) => ({
+      text: sanitizeTtsText(s.text),
+      voice: s.voice,
+      rate: s.rate,
+    }))
+    .filter((s) => s.text.length > 0);
+  if (valid.length === 0) return '';
+  if (valid.length === 1) {
+    return buildTtsCacheKey(valid[0].text, valid[0].voice, valid[0].rate);
+  }
+  const cleanGap = clampMultiGapMs(gapMs);
+  return `multi::${cleanGap}::${valid
+    .map((s) => buildTtsCacheKey(s.text, s.voice, s.rate))
+    .join('||')}`;
+}
 
-  const cached = cache.get(key);
+async function runQueuedTtsNetworkFetch(options: {
+  cacheKey: string;
+  requestUrl: string;
+  requestInit: RequestInit;
+  cache: TtsBlobLruCache;
+  breaker: TtsCircuitBreaker;
+  inFlight: Map<string, Promise<Blob>>;
+  queue: TtsFetchQueue;
+  fetchFn: typeof fetch;
+  timeoutMs: number;
+  nowMs: number;
+  signal?: AbortSignal;
+  isPrefetch?: boolean;
+}): Promise<{ blob: Blob; fromCache: boolean }> {
+  const cached = options.cache.get(options.cacheKey);
   if (cached) {
     return { blob: cached, fromCache: true };
   }
 
-  if (!breaker.canAttempt(nowMs)) {
+  if (!options.breaker.canAttempt(options.nowMs)) {
     throw new TtsFetchError('AI TTS circuit breaker cooldown active', false);
   }
 
-  const fetchFn = options.fetchImpl ?? (typeof fetch !== 'undefined' ? fetch : null);
-  if (!fetchFn) {
-    throw new TtsFetchError('Fetch unavailable', true);
-  }
-
-  let sharedPromise = inFlight.get(key);
+  let sharedPromise = options.inFlight.get(options.cacheKey);
   if (!sharedPromise) {
-    const requestUrl = buildTtsRequestUrl(cleanText, options.voice, options.rate);
-    const timeoutMs = options.timeoutMs ?? TTS_REQUEST_TIMEOUT_MS;
+    const priority: TtsFetchPriority = options.isPrefetch ? 'low' : 'high';
+    const maxAttempts = options.isPrefetch ? 1 : 2;
 
     sharedPromise = (async () => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const res = await fetchFn(requestUrl, {
-          method: 'GET',
-          signal: controller.signal,
-        });
-        const contentType = (res.headers.get('content-type') || '').toLowerCase();
-        if (!res.ok) {
-          // 404（例如本機 Vite 未開 Functions）或回傳 HTML 代表此環境無 /api/tts，直接進冷卻
-          const tripFast = res.status === 404 || contentType.includes('text/html');
-          breaker.recordFailure(Date.now(), tripFast);
-          throw new TtsFetchError(`TTS HTTP ${res.status}`, tripFast);
-        }
-        if (!contentType.includes('audio') && !contentType.includes('octet-stream')) {
-          breaker.recordFailure(Date.now(), true);
-          throw new TtsFetchError(`Unexpected TTS content-type: ${contentType}`, true);
-        }
-        const blob = await res.blob();
-        if (!blob || blob.size < 64) {
-          breaker.recordFailure(Date.now(), false);
-          throw new TtsFetchError('TTS returned empty audio payload', false);
-        }
-        cache.set(key, blob);
-        breaker.recordSuccess();
-        return blob;
-      } catch (err) {
-        if (!(err instanceof TtsFetchError)) {
-          breaker.recordFailure(Date.now(), false);
-          throw new TtsFetchError(
-            err instanceof Error ? err.message : 'TTS fetch failed',
-            false
-          );
-        }
-        throw err;
+        return await options.queue.enqueue(
+          priority,
+          async () => {
+            // 若在排隊期間已有前景/其他請求先快取完成，直接沿用快取
+            const alreadyCached = options.cache.get(options.cacheKey);
+            if (alreadyCached) {
+              return alreadyCached;
+            }
+
+            let lastErr: Error | null = null;
+            for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+              try {
+                const res = await options.fetchFn(options.requestUrl, {
+                  ...options.requestInit,
+                  signal: controller.signal,
+                });
+                const contentType = (res.headers.get('content-type') || '').toLowerCase();
+                if (!res.ok) {
+                  // 404（例如本機 Vite 未開 Functions）或回傳 HTML 代表此環境無 /api/tts，直接進冷卻
+                  const tripFast = res.status === 404 || contentType.includes('text/html');
+                  if (tripFast) {
+                    options.breaker.recordFailure(Date.now(), true);
+                  } else if (!options.isPrefetch && attempt === maxAttempts) {
+                    options.breaker.recordFailure(Date.now(), false);
+                  }
+                  const err = new TtsFetchError(`TTS HTTP ${res.status}`, tripFast);
+                  if (tripFast || attempt >= maxAttempts) {
+                    throw err;
+                  }
+                  lastErr = err;
+                  await new Promise((r) => setTimeout(r, 120));
+                  continue;
+                }
+                if (!contentType.includes('audio') && !contentType.includes('octet-stream')) {
+                  options.breaker.recordFailure(Date.now(), true);
+                  throw new TtsFetchError(`Unexpected TTS content-type: ${contentType}`, true);
+                }
+                const blob = await res.blob();
+                if (!blob || blob.size < 64) {
+                  const err = new TtsFetchError('TTS returned empty audio payload', false);
+                  if (!options.isPrefetch && attempt === maxAttempts) {
+                    options.breaker.recordFailure(Date.now(), false);
+                  }
+                  if (attempt >= maxAttempts) throw err;
+                  lastErr = err;
+                  await new Promise((r) => setTimeout(r, 120));
+                  continue;
+                }
+                options.cache.set(options.cacheKey, blob);
+                options.breaker.recordSuccess();
+                return blob;
+              } catch (err) {
+                if (err instanceof TtsFetchError) {
+                  if (err.shouldTripImmediately || attempt >= maxAttempts) {
+                    throw err;
+                  }
+                  lastErr = err;
+                } else {
+                  if (!options.isPrefetch && attempt === maxAttempts) {
+                    options.breaker.recordFailure(Date.now(), false);
+                  }
+                  const wrapped = new TtsFetchError(
+                    err instanceof Error ? err.message : 'TTS fetch failed',
+                    false
+                  );
+                  if (attempt >= maxAttempts) {
+                    throw wrapped;
+                  }
+                  lastErr = wrapped;
+                }
+                await new Promise((r) => setTimeout(r, 120));
+              } finally {
+                clearTimeout(timer);
+              }
+            }
+            throw lastErr ?? new TtsFetchError('TTS fetch failed', false);
+          },
+          options.signal
+        );
       } finally {
-        clearTimeout(timer);
-        inFlight.delete(key);
+        options.inFlight.delete(options.cacheKey);
       }
     })();
 
-    inFlight.set(key, sharedPromise);
+    options.inFlight.set(options.cacheKey, sharedPromise);
   }
 
   if (!options.signal) {
@@ -491,6 +651,154 @@ export async function fetchEdgeTtsBlob(options: {
   return { blob, fromCache: false };
 }
 
+export async function fetchEdgeTtsBlob(options: {
+  text: string;
+  voice: string;
+  rate: number;
+  fetchImpl?: typeof fetch;
+  cache?: TtsBlobLruCache;
+  breaker?: TtsCircuitBreaker;
+  inFlightMap?: Map<string, Promise<Blob>>;
+  queue?: TtsFetchQueue;
+  timeoutMs?: number;
+  nowMs?: number;
+  signal?: AbortSignal;
+  isPrefetch?: boolean;
+}): Promise<{ blob: Blob; fromCache: boolean }> {
+  const cleanText = sanitizeTtsText(options.text);
+  if (!cleanText) {
+    throw new TtsFetchError('Empty TTS text', false);
+  }
+
+  const cache = options.cache ?? clientCache;
+  const breaker = options.breaker ?? defaultBreaker;
+  const inFlight = options.inFlightMap ?? inFlightFetches;
+  const queue = options.queue ?? defaultFetchQueue;
+  const nowMs = options.nowMs ?? Date.now();
+  const key = buildTtsCacheKey(cleanText, options.voice, options.rate);
+
+  const fetchFn = options.fetchImpl ?? (typeof fetch !== 'undefined' ? fetch : null);
+  if (!fetchFn) {
+    throw new TtsFetchError('Fetch unavailable', true);
+  }
+
+  const runnerOpts = {
+    cacheKey: key,
+    requestUrl: buildTtsRequestUrl(cleanText, options.voice, options.rate),
+    requestInit: { method: 'GET' } as RequestInit,
+    cache,
+    breaker,
+    inFlight,
+    queue,
+    timeoutMs: options.timeoutMs ?? TTS_REQUEST_TIMEOUT_MS,
+    nowMs,
+    signal: options.signal,
+    isPrefetch: options.isPrefetch,
+    fetchFn,
+  };
+  return runQueuedTtsNetworkFetch(runnerOpts);
+}
+
+export async function fetchMultiEdgeTtsBlob(options: {
+  segments: readonly MultiTtsSegmentSpec[];
+  gapMs?: number;
+  fetchImpl?: typeof fetch;
+  cache?: TtsBlobLruCache;
+  breaker?: TtsCircuitBreaker;
+  inFlightMap?: Map<string, Promise<Blob>>;
+  queue?: TtsFetchQueue;
+  timeoutMs?: number;
+  nowMs?: number;
+  signal?: AbortSignal;
+  isPrefetch?: boolean;
+}): Promise<{ blob: Blob; fromCache: boolean }> {
+  const cleanSegments = options.segments
+    .map((s) => ({
+      text: sanitizeTtsText(s.text),
+      voice: s.voice,
+      rate: s.rate,
+    }))
+    .filter((s) => s.text.length > 0);
+
+  if (cleanSegments.length === 0) {
+    throw new TtsFetchError('Empty TTS text', false);
+  }
+
+  if (cleanSegments.length === 1) {
+    return fetchEdgeTtsBlob({
+      text: cleanSegments[0].text,
+      voice: cleanSegments[0].voice,
+      rate: cleanSegments[0].rate,
+      fetchImpl: options.fetchImpl,
+      cache: options.cache,
+      breaker: options.breaker,
+      inFlightMap: options.inFlightMap,
+      queue: options.queue,
+      timeoutMs: options.timeoutMs,
+      nowMs: options.nowMs,
+      signal: options.signal,
+      isPrefetch: options.isPrefetch,
+    });
+  }
+
+  const cache = options.cache ?? clientCache;
+  const breaker = options.breaker ?? defaultBreaker;
+  const inFlight = options.inFlightMap ?? inFlightFetches;
+  const queue = options.queue ?? defaultFetchQueue;
+  const nowMs = options.nowMs ?? Date.now();
+  const cleanGapMs = clampMultiGapMs(options.gapMs);
+  const combinedKey = buildMultiTtsCacheKey(cleanSegments, cleanGapMs);
+
+  const cachedCombined = cache.get(combinedKey);
+  if (cachedCombined) {
+    return { blob: cachedCombined, fromCache: true };
+  }
+
+  // 若先前單語模式已在本地快取過所有分片，0ms 本機直接無損縫合，不發網路請求
+  const singleBlobs = cleanSegments.map((s) =>
+    cache.get(buildTtsCacheKey(s.text, s.voice, s.rate))
+  );
+  if (singleBlobs.every((b): b is Blob => Boolean(b))) {
+    const stitched = await stitchEdgeMp3BlobsWithSilence(singleBlobs, cleanGapMs);
+    cache.set(combinedKey, stitched);
+    return { blob: stitched, fromCache: true };
+  }
+
+  const fetchFn = options.fetchImpl ?? (typeof fetch !== 'undefined' ? fetch : null);
+  if (!fetchFn) {
+    throw new TtsFetchError('Fetch unavailable', true);
+  }
+
+  const payload = JSON.stringify({
+    segments: cleanSegments.map((s) => ({
+      text: s.text,
+      voice: s.voice,
+      rate: formatEdgeRatePercent(s.rate),
+    })),
+    gapMs: cleanGapMs,
+  });
+
+  const runnerOpts = {
+    cacheKey: combinedKey,
+    requestUrl: '/api/tts',
+    requestInit: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+    } as RequestInit,
+    cache,
+    breaker,
+    inFlight,
+    queue,
+    timeoutMs: options.timeoutMs ?? TTS_REQUEST_TIMEOUT_MS,
+    nowMs,
+    signal: options.signal,
+    isPrefetch: options.isPrefetch,
+    fetchFn,
+  };
+  return runQueuedTtsNetworkFetch(runnerOpts);
+}
+
 export function prefetchEdgeTtsAudio(options: {
   text: string;
   voice: string;
@@ -505,8 +813,25 @@ export function prefetchEdgeTtsAudio(options: {
     text: cleanText,
     voice: options.voice,
     rate: options.rate,
+    isPrefetch: true,
   }).catch(() => {
-    // 預載失敗靜默忽略，避免影響目前朗讀
+    // 預載失敗靜默忽略，絕不影響前景與熔斷計數
+  });
+}
+
+export function prefetchMultiEdgeTtsAudio(options: {
+  segments: readonly MultiTtsSegmentSpec[];
+  gapMs?: number;
+}): void {
+  if (!canAttemptAiTts()) return;
+  const key = buildMultiTtsCacheKey(options.segments, options.gapMs);
+  if (!key || clientCache.has(key) || inFlightFetches.has(key)) return;
+  void fetchMultiEdgeTtsBlob({
+    segments: options.segments,
+    gapMs: options.gapMs,
+    isPrefetch: true,
+  }).catch(() => {
+    // 預載失敗靜默忽略，絕不影響前景與熔斷計數
   });
 }
 
