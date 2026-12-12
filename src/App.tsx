@@ -98,16 +98,18 @@ import {
 import {
   AI_COLD_START_PREROLL_MS,
   AI_MID_STREAM_JUMP_PREROLL_MS,
+  BILINGUAL_INTRA_GAP_MS,
 } from './lib/mp3PreRoll';
 import { clearMediaSession, syncMediaSession } from './lib/mediaSession';
 import {
   canAttemptAiTts,
   clearActiveFetchAbort,
   createActiveFetchAbort,
-  fetchEdgeTtsBlob,
+  fetchMultiEdgeTtsBlob,
   isKeepAliveWarm,
   playTtsBlobOnSharedAudio,
   prefetchEdgeTtsAudio,
+  prefetchMultiEdgeTtsAudio,
   resetAiTtsCircuitBreaker,
   setBackgroundAudioKeepAlive,
   stopSharedTtsAudio,
@@ -135,10 +137,12 @@ import {
 } from './lib/pdfExport';
 import {
   DEFAULT_EN_SPEECH_RATE,
+  DEFAULT_PAUSE_GAP,
   DEFAULT_READING_FONT_SCALE,
   DEFAULT_ZH_SPEECH_RATE,
   EN_SPEECH_RATE_PRESETS,
   EN_SPEECH_RATE_STORAGE_KEY,
+  PAUSE_GAP_STORAGE_KEY,
   READING_FONT_SCALE_STORAGE_KEY,
   ZH_SPEECH_RATE_PRESETS,
   ZH_SPEECH_RATE_STORAGE_KEY,
@@ -147,6 +151,7 @@ import {
   getEffectiveSpeechRate,
   getLoopModeInfo,
   getLyricsTypographyClasses,
+  normalizePauseGap,
   normalizeReadingFontScale,
   normalizeSpeechRate,
   type LoopMode,
@@ -205,14 +210,7 @@ type AudioMode = 'en_only' | 'en_zh' | 'zh_en';
 type TabType = 'player' | 'library' | 'vocab' | 'practice' | 'notes';
 type SleepTimerMode = 'off' | '15m' | '30m' | 'end_of_article';
 
-const PAUSE_GAP_STORAGE_KEY = 'hydrogen_pause_gap_v1';
 const PREFS_UPDATED_AT_STORAGE_KEY = 'hydrogen_prefs_updated_at_v1';
-
-const normalizePauseGap = (val: unknown): number => {
-  const num = typeof val === 'number' ? val : Number(val);
-  if (!Number.isFinite(num)) return 1.2;
-  return Math.min(4.0, Math.max(0.2, Math.round(num * 10) / 10));
-};
 
 // 自動依句子平均長度與長單字比例計算 Easy / Med / Hard
 const calcDifficultyFromSentences = (sentences: { en: string }[], forceEasy = false): DifficultyLevel => {
@@ -481,9 +479,9 @@ export default function App() {
   });
   const [pauseGap, setPauseGap] = useState<number>(() => {
     try {
-      return normalizePauseGap(localStorage.getItem(PAUSE_GAP_STORAGE_KEY) ?? 1.2);
+      return normalizePauseGap(localStorage.getItem(PAUSE_GAP_STORAGE_KEY) ?? DEFAULT_PAUSE_GAP);
     } catch {
-      return 1.2;
+      return DEFAULT_PAUSE_GAP;
     }
   });
   const [autoResumeAfterLookup, setAutoResumeAfterLookup] = useState<boolean>(
@@ -1371,22 +1369,48 @@ export default function App() {
     });
   };
 
+  const prefetchBilingualSpeech = (
+    segments: ReadonlyArray<{
+      text: string;
+      lang: 'en-US' | 'zh-TW';
+      rateOverride?: number;
+    }>,
+    gapMs = BILINGUAL_INTRA_GAP_MS
+  ) => {
+    if (voiceEngineRef.current !== 'ai' || !canAttemptAiTts()) return;
+    const mapped: Array<{ text: string; voice: string; rate: number }> = [];
+    for (const seg of segments) {
+      const cleanText = seg.text.trim();
+      if (!cleanText) continue;
+      const voicePref =
+        seg.lang === 'en-US' ? preferredEnVoiceRef.current : preferredZhVoiceRef.current;
+      const aiVoice = resolveAiVoiceForRole(seg.lang, voicePref);
+      if (!aiVoice) return;
+      mapped.push({
+        text: cleanText,
+        voice: aiVoice.shortName,
+        rate: getEffectiveSpeechRate(
+          seg.lang,
+          speechRateEnRef.current,
+          speechRateZhRef.current,
+          seg.rateOverride
+        ),
+      });
+    }
+    if (mapped.length === 0) return;
+    if (mapped.length === 1) {
+      prefetchEdgeTtsAudio(mapped[0]);
+    } else {
+      prefetchMultiEdgeTtsAudio({ segments: mapped, gapMs });
+    }
+  };
+
   const prefetchSpeech = (
     text: string,
     lang: 'en-US' | 'zh-TW',
     rateOverride?: number
   ) => {
-    const cleanText = text.trim();
-    if (!cleanText || voiceEngineRef.current !== 'ai' || !canAttemptAiTts()) return;
-    const voicePref =
-      lang === 'en-US' ? preferredEnVoiceRef.current : preferredZhVoiceRef.current;
-    const aiVoice = resolveAiVoiceForRole(lang, voicePref);
-    if (!aiVoice) return;
-    prefetchEdgeTtsAudio({
-      text: cleanText,
-      voice: aiVoice.shortName,
-      rate: getEffectiveSpeechRate(lang, speechRateEnRef.current, speechRateZhRef.current, rateOverride),
-    });
+    prefetchBilingualSpeech([{ text, lang, rateOverride }]);
   };
 
   const primeActiveAudioChannels = (startKeepAlive = false) => {
@@ -1398,29 +1422,57 @@ export default function App() {
   };
   primeActiveAudioChannelsRef.current = primeActiveAudioChannels;
 
-  const speakText = (
-    text: string,
-    lang: 'en-US' | 'zh-TW',
+  const speakSegments = (
+    segments: ReadonlyArray<{
+      text: string;
+      lang: 'en-US' | 'zh-TW';
+      rateOverride?: number;
+    }>,
     sessionId: number,
-    rateOverride?: number
+    options?: {
+      gapMs?: number;
+      onPlaybackStarted?: () => void;
+    }
   ): Promise<void> => {
-    const cleanText = text.trim();
-    if (!cleanText || playSessionRef.current !== sessionId || typeof window === 'undefined') {
+    const cleanSegments = segments
+      .map((seg) => ({
+        cleanText: seg.text.trim(),
+        lang: seg.lang,
+        rateOverride: seg.rateOverride,
+      }))
+      .filter((seg) => seg.cleanText.length > 0);
+
+    if (
+      cleanSegments.length === 0 ||
+      playSessionRef.current !== sessionId ||
+      typeof window === 'undefined'
+    ) {
       return Promise.resolve();
     }
 
     const attemptId = ++speechAttemptRef.current;
-    const rate = getEffectiveSpeechRate(
-      lang,
-      speechRateEnRef.current,
-      speechRateZhRef.current,
-      rateOverride
-    );
-    const voicePref =
-      lang === 'en-US' ? preferredEnVoiceRef.current : preferredZhVoiceRef.current;
-    const aiVoice = voiceEngineRef.current === 'ai' ? resolveAiVoiceForRole(lang, voicePref) : null;
-    const synth = 'speechSynthesis' in window ? window.speechSynthesis : null;
+    const gapMs = options?.gapMs ?? BILINGUAL_INTRA_GAP_MS;
+    const resolvedSegments = cleanSegments.map((seg) => {
+      const rate = getEffectiveSpeechRate(
+        seg.lang,
+        speechRateEnRef.current,
+        speechRateZhRef.current,
+        seg.rateOverride
+      );
+      const voicePref =
+        seg.lang === 'en-US' ? preferredEnVoiceRef.current : preferredZhVoiceRef.current;
+      const aiVoice =
+        voiceEngineRef.current === 'ai' ? resolveAiVoiceForRole(seg.lang, voicePref) : null;
+      return {
+        cleanText: seg.cleanText,
+        lang: seg.lang,
+        rate,
+        voicePref,
+        aiVoice,
+      };
+    });
 
+    const synth = 'speechSynthesis' in window ? window.speechSynthesis : null;
     const keepAliveWarm = isKeepAliveWarm();
     const didInterruptAi = stopSharedTtsAudio();
     const didCancelLocal = cancelSpeechIfBusy(synth);
@@ -1430,43 +1482,81 @@ export default function App() {
       didCancelBusySpeech: didInterruptAi || didCancelLocal,
     });
 
-    const speakLocalFallback = (): Promise<void> =>
-      new Promise((resolve) => {
+    const speakLocalSequence = async (): Promise<void> => {
+      let startedNotified = false;
+      for (let i = 0; i < resolvedSegments.length; i += 1) {
         if (
           !synth ||
           playSessionRef.current !== sessionId ||
           speechAttemptRef.current !== attemptId
         ) {
-          resolve();
           return;
         }
-
-        const utterance = new SpeechSynthesisUtterance(cleanText);
-        utterance.lang = lang;
-        utterance.rate = rate;
-
-        const voices = synth.getVoices();
-        const preferred = resolveVoicePreference(voices, lang, voicePref);
-        if (preferred) {
-          utterance.voice = preferred;
-          if (preferred.lang) utterance.lang = preferred.lang;
+        if (i > 0 && gapMs > 0) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, gapMs));
+          if (playSessionRef.current !== sessionId || speechAttemptRef.current !== attemptId) {
+            return;
+          }
         }
+        const seg = resolvedSegments[i];
+        await new Promise<void>((resolve) => {
+          if (
+            !synth ||
+            playSessionRef.current !== sessionId ||
+            speechAttemptRef.current !== attemptId
+          ) {
+            resolve();
+            return;
+          }
 
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
+          const utterance = new SpeechSynthesisUtterance(seg.cleanText);
+          utterance.lang = seg.lang;
+          utterance.rate = seg.rate;
+
+          const voices = synth.getVoices();
+          const preferred = resolveVoicePreference(voices, seg.lang, seg.voicePref);
+          if (preferred) {
+            utterance.voice = preferred;
+            if (preferred.lang) utterance.lang = preferred.lang;
+          }
+
+          let settled = false;
+          let watchdogId: number | null = null;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (watchdogId !== null) window.clearTimeout(watchdogId);
+            lastAudioActiveAtRef.current = Date.now();
+            resolve();
+          };
+          const maxWaitMs = Math.max(
+            8_000,
+            Math.min(45_000, Math.ceil((seg.cleanText.length / Math.max(0.5, seg.rate)) * 450))
+          );
+          watchdogId = window.setTimeout(() => {
+            cancelSpeechIfBusy(synth);
+            finish();
+          }, maxWaitMs);
+
+          utterance.onend = finish;
+          utterance.onerror = finish;
           lastAudioActiveAtRef.current = Date.now();
-          resolve();
-        };
-        utterance.onend = finish;
-        utterance.onerror = finish;
-        lastAudioActiveAtRef.current = Date.now();
-        markRealSpeechStarted();
-        synth.speak(utterance);
-      });
+          markRealSpeechStarted();
+          if (!startedNotified) {
+            startedNotified = true;
+            options?.onPlaybackStarted?.();
+          }
+          synth.speak(utterance);
+        });
+      }
+    };
 
-    if (aiVoice && canAttemptAiTts()) {
+    const canUseAiForAll =
+      voiceEngineRef.current === 'ai' &&
+      canAttemptAiTts() &&
+      resolvedSegments.every((seg) => seg.aiVoice !== null);
+
+    if (canUseAiForAll) {
       const fetchCtrl = createActiveFetchAbort();
       primeSpeechChannelsSync({ includeLocalSpeech: false });
 
@@ -1482,14 +1572,15 @@ export default function App() {
 
       return (async () => {
         try {
-          const [{ blob }] = await Promise.all([
-            fetchEdgeTtsBlob({
-              text: cleanText,
-              voice: aiVoice.shortName,
-              rate,
-              signal: fetchCtrl.signal,
-            }),
-          ]);
+          const { blob } = await fetchMultiEdgeTtsBlob({
+            segments: resolvedSegments.map((seg) => ({
+              text: seg.cleanText,
+              voice: seg.aiVoice!.shortName,
+              rate: seg.rate,
+            })),
+            gapMs,
+            signal: fetchCtrl.signal,
+          });
           clearActiveFetchAbort(fetchCtrl);
 
           if (
@@ -1500,6 +1591,7 @@ export default function App() {
           }
 
           setAiTtsStatus('ready');
+          options?.onPlaybackStarted?.();
           const outcome = await playTtsBlobOnSharedAudio(blob, {
             signal: fetchCtrl.signal,
             preRollMs: aiPreRollMs,
@@ -1531,24 +1623,31 @@ export default function App() {
           if (isColdStart) {
             await ensureAudioChannelWarm(SPEECH_WARMUP_DELAY_MS).catch(() => {});
           }
-          await speakLocalFallback();
+          await speakLocalSequence();
         }
       })();
     }
 
     if (delayMs >= SPEECH_WARMUP_DELAY_MS) {
       primeSpeechChannelsSync({ includeLocalSpeech: true });
-      return ensureAudioChannelWarm(delayMs).then(speakLocalFallback, speakLocalFallback);
+      return ensureAudioChannelWarm(delayMs).then(speakLocalSequence, speakLocalSequence);
     }
     if (delayMs > 0) {
       return new Promise<void>((resolve) => {
         window.setTimeout(() => {
-          void speakLocalFallback().then(resolve);
+          void speakLocalSequence().then(resolve);
         }, delayMs);
       });
     }
-    return speakLocalFallback();
+    return speakLocalSequence();
   };
+
+  const speakText = (
+    text: string,
+    lang: 'en-US' | 'zh-TW',
+    sessionId: number,
+    rateOverride?: number
+  ): Promise<void> => speakSegments([{ text, lang, rateOverride }], sessionId);
 
   const previewVoice = (lang: 'en-US' | 'zh-TW') => {
     if (typeof window === 'undefined') return;
@@ -1663,40 +1762,44 @@ export default function App() {
 
     const upcomingSentence = currentArticle.sentences[currentIndex + 1];
 
+    const buildSegmentsForSentence = (item: { en: string; zh: string }) =>
+      audioMode === 'en_only'
+        ? [{ text: item.en, lang: 'en-US' as const }]
+        : audioMode === 'en_zh'
+        ? [
+            { text: item.en, lang: 'en-US' as const },
+            { text: item.zh, lang: 'zh-TW' as const },
+          ]
+        : [
+            { text: item.zh, lang: 'zh-TW' as const },
+            { text: item.en, lang: 'en-US' as const },
+          ];
+
+    const enqueueNextSentencePrefetch = () => {
+      if (!upcomingSentence) return;
+      prefetchBilingualSpeech(buildSegmentsForSentence(upcomingSentence), BILINGUAL_INTRA_GAP_MS);
+    };
+
     const runSequence = async () => {
+      const currentSegments = buildSegmentsForSentence(sentence);
       const announceTitle = shouldAnnounceTitle(pendingTitleAnnounceRef.current, currentArticle.id, currentIndex);
       pendingTitleAnnounceRef.current = null;
       if (announceTitle) {
-        if (audioMode !== 'zh_en') {
-          prefetchSpeech(sentence.en, 'en-US');
-        } else {
-          prefetchSpeech(sentence.zh, 'zh-TW');
-        }
-        await speakText(nextArticleAnnouncement(currentArticle.titleEn, currentArticle.title), 'en-US', sessionId);
+        await speakSegments(
+          [{ text: nextArticleAnnouncement(currentArticle.titleEn, currentArticle.title), lang: 'en-US' }],
+          sessionId,
+          {
+            onPlaybackStarted: () => prefetchBilingualSpeech(currentSegments, BILINGUAL_INTRA_GAP_MS),
+          }
+        );
         await waitMs(1000, sessionId);
         if (playSessionRef.current !== sessionId) return;
       }
 
-      if (upcomingSentence) {
-        prefetchSpeech(upcomingSentence.en, 'en-US');
-        if (audioMode !== 'en_only') {
-          prefetchSpeech(upcomingSentence.zh, 'zh-TW');
-        }
-      }
-
-      if (audioMode === 'en_only') {
-        await speakText(sentence.en, 'en-US', sessionId);
-      } else if (audioMode === 'en_zh') {
-        prefetchSpeech(sentence.zh, 'zh-TW');
-        await speakText(sentence.en, 'en-US', sessionId);
-        await waitMs(450, sessionId);
-        await speakText(sentence.zh, 'zh-TW', sessionId);
-      } else {
-        prefetchSpeech(sentence.en, 'en-US');
-        await speakText(sentence.zh, 'zh-TW', sessionId);
-        await waitMs(450, sessionId);
-        await speakText(sentence.en, 'en-US', sessionId);
-      }
+      await speakSegments(currentSegments, sessionId, {
+        gapMs: BILINGUAL_INTRA_GAP_MS,
+        onPlaybackStarted: enqueueNextSentencePrefetch,
+      });
 
       if (playSessionRef.current !== sessionId) return;
       await waitMs(pauseGap * 1000, sessionId);

@@ -8,6 +8,7 @@ export const MP3_24KHZ_48KBPS_FRAME_BYTES = 144;
 export const MP3_24KHZ_48KBPS_FRAME_MS = 24;
 export const AI_COLD_START_PREROLL_MS = 500;
 export const AI_MID_STREAM_JUMP_PREROLL_MS = 96;
+export const BILINGUAL_INTRA_GAP_MS = 450;
 
 // 0xFF 0xF3 0x64 0xC4 = MPEG-2 (0b10), Layer 3 (0b01), No CRC (1), 48kbps (0x6), 24kHz (0b01 -> MPEG-2 24kHz), No pad (0), Mono (0b11)
 const EDGE_MP3_HEADER = [0xff, 0xf3, 0x64, 0xc4] as const;
@@ -83,6 +84,71 @@ export async function prependMp3SilenceToBlob(blob: Blob, durationMs: number): P
   } catch {
     return blob;
   }
+}
+
+export function stitchEdgeMp3BuffersWithSilence(
+  parts: readonly Uint8Array[],
+  gapMs = BILINGUAL_INTRA_GAP_MS
+): Uint8Array {
+  const nonEmpty = parts.filter((p) => p.byteLength > 0);
+  if (nonEmpty.length === 0) return new Uint8Array(0);
+  if (nonEmpty.length === 1) return nonEmpty[0];
+
+  const useSilenceGap =
+    Number.isFinite(gapMs) &&
+    gapMs > 0 &&
+    nonEmpty.every((p) => isEdge24k48kMonoMp3(p));
+  const silentGap = useSilenceGap ? buildSilentMp3Frames(gapMs) : new Uint8Array(0);
+
+  let totalLength = silentGap.byteLength * (nonEmpty.length - 1);
+  for (const part of nonEmpty) {
+    totalLength += part.byteLength;
+  }
+
+  const out = new Uint8Array(totalLength);
+  let offset = 0;
+  for (let i = 0; i < nonEmpty.length; i += 1) {
+    if (i > 0 && silentGap.byteLength > 0) {
+      out.set(silentGap, offset);
+      offset += silentGap.byteLength;
+    }
+    out.set(nonEmpty[i], offset);
+    offset += nonEmpty[i].byteLength;
+  }
+  return out;
+}
+
+export async function stitchEdgeMp3BlobsWithSilence(
+  blobs: readonly Blob[],
+  gapMs = BILINGUAL_INTRA_GAP_MS
+): Promise<Blob> {
+  const nonEmpty = blobs.filter((b) => b.size > 0);
+  if (nonEmpty.length === 0) {
+    return new Blob([], { type: 'audio/mpeg' });
+  }
+  if (nonEmpty.length === 1) return nonEmpty[0];
+
+  let allEdgeMp3 = Number.isFinite(gapMs) && gapMs > 0;
+  if (allEdgeMp3) {
+    try {
+      const headers = await Promise.all(
+        nonEmpty.map(async (b) => new Uint8Array(await b.slice(0, 16).arrayBuffer()))
+      );
+      allEdgeMp3 = headers.every((h) => isEdge24k48kMonoMp3(h));
+    } catch {
+      allEdgeMp3 = false;
+    }
+  }
+
+  const silentGap = allEdgeMp3 ? buildSilentMp3Frames(gapMs) : new Uint8Array(0);
+  const blobParts: BlobPart[] = [];
+  for (let i = 0; i < nonEmpty.length; i += 1) {
+    if (i > 0 && silentGap.byteLength > 0) {
+      blobParts.push(silentGap.slice().buffer);
+    }
+    blobParts.push(nonEmpty[i]);
+  }
+  return new Blob(blobParts, { type: nonEmpty[0].type || 'audio/mpeg' });
 }
 
 /**

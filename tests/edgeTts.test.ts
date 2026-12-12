@@ -6,12 +6,16 @@ import {
   EDGE_MAX_TEXT_LENGTH,
   EDGE_TRUSTED_CLIENT_TOKEN,
   buildEdgeEndpointConfigs,
+  buildMultiTtsCacheInput,
   buildSpeechConfigFrame,
   buildSsmlFrame,
   computeClockSkewSeconds,
   concatAudioChunks,
   formatEdgeRatePercent,
   generateSecMsGecV2,
+  normalizeTtsGapMs,
+  normalizeTtsSegments,
+  orderEdgeEndpointsForLang,
   parseEdgeBinaryAudioFrame,
   parseEdgeTextHeaders,
   sanitizeAllowedEdgeVoice,
@@ -115,7 +119,7 @@ test('binary Edge WebSocket frame parser and chunk concatenation extract MP3 aud
   assert.equal(textHdrs.Path, 'turn.end');
 });
 
-test('buildEdgeEndpointConfigs prepares both primary and secondary Edge v2 endpoints', () => {
+test('buildEdgeEndpointConfigs & orderEdgeEndpointsForLang optimize zh-TW routing', () => {
   const configs = buildEdgeEndpointConfigs({
     secMsGec: 'DEAD-BEEF',
     connectionId: 'CONN1',
@@ -128,4 +132,38 @@ test('buildEdgeEndpointConfigs prepares both primary and secondary Edge v2 endpo
   assert.ok(configs[1].fetchUrl.includes('Ocp-Apim-Subscription-Key='));
   assert.ok(configs[1].fetchUrl.includes('Sec-MS-GEC-Version=2-155.0.4283.45'));
   assert.equal(configs[0].headers.Cookie, 'muid=MUID1;');
+
+  const zhOrder = orderEdgeEndpointsForLang(configs, 'zh-TW');
+  assert.deepEqual(
+    zhOrder.map((c) => c.id),
+    ['secondary_msedgeservices', 'primary_readaloud']
+  );
+
+  const enOrder = orderEdgeEndpointsForLang(configs, 'en-GB');
+  assert.deepEqual(
+    enOrder.map((c) => c.id),
+    ['primary_readaloud', 'secondary_msedgeservices']
+  );
+});
+
+test('normalizeTtsSegments & buildMultiTtsCacheInput sanitize and canonicalize bilingual pairs', () => {
+  assert.equal(normalizeTtsGapMs(undefined), 450);
+  assert.equal(normalizeTtsGapMs(9000), 2000);
+  assert.equal(normalizeTtsGapMs(-50), 0);
+
+  const segs = normalizeTtsSegments([
+    { text: '  Hello world  ', voice: 'en-GB-RyanNeural', rate: 0.85 },
+    { text: '', voice: 'zh-TW-YunJheNeural', rate: 1.5 },
+    { text: '你好世界', voice: 'zh-TW-YunJheNeural', rate: 1.5 },
+    { text: 'ignored third', voice: 'en-US-AvaMultilingualNeural', rate: 1.0 },
+  ]);
+  assert.equal(segs.length, 2);
+  assert.equal(segs[0].singleCacheInput, 'en-GB-RyanNeural::-15%::Hello world');
+  assert.equal(segs[1].singleCacheInput, 'zh-TW-YunJheNeural::+50%::你好世界');
+
+  assert.equal(
+    buildMultiTtsCacheInput(segs, 450),
+    'multi::450::en-GB-RyanNeural::-15%::Hello world||zh-TW-YunJheNeural::+50%::你好世界'
+  );
+  assert.equal(buildMultiTtsCacheInput([segs[0]], 450), 'en-GB-RyanNeural::-15%::Hello world');
 });

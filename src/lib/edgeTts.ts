@@ -504,3 +504,79 @@ export function buildEdgeEndpointConfigs(options: {
     },
   ];
 }
+
+export const EDGE_MULTI_GAP_DEFAULT_MS = 450;
+export const EDGE_MULTI_GAP_MAX_MS = 2000;
+export const EDGE_MAX_SEGMENTS = 2;
+
+export interface TtsSegmentInput {
+  text?: unknown;
+  voice?: unknown;
+  rate?: unknown;
+}
+
+export interface NormalizedTtsSegment {
+  cleanText: string;
+  shortName: string;
+  xmlLang: string;
+  ratePercent: string;
+  singleCacheInput: string;
+}
+
+export function normalizeTtsGapMs(rawGap: unknown): number {
+  const num =
+    typeof rawGap === 'number'
+      ? rawGap
+      : typeof rawGap === 'string' && rawGap.trim().length > 0
+      ? Number(rawGap)
+      : NaN;
+  if (!Number.isFinite(num)) return EDGE_MULTI_GAP_DEFAULT_MS;
+  return Math.max(0, Math.min(EDGE_MULTI_GAP_MAX_MS, Math.round(num)));
+}
+
+export function normalizeTtsSegments(rawSegments: unknown): NormalizedTtsSegment[] {
+  if (!Array.isArray(rawSegments)) return [];
+  const out: NormalizedTtsSegment[] = [];
+  for (const item of rawSegments) {
+    if (!item || typeof item !== 'object') continue;
+    const raw = item as TtsSegmentInput;
+    const rawText = typeof raw.text === 'string' ? raw.text : '';
+    const cleanText = sanitizeTtsText(rawText);
+    if (!cleanText) continue;
+    const rawVoice = typeof raw.voice === 'string' ? raw.voice : '';
+    const { shortName, xmlLang } = sanitizeAllowedEdgeVoice(rawVoice);
+    const rawRate =
+      typeof raw.rate === 'string' || typeof raw.rate === 'number' ? raw.rate : '+0%';
+    const ratePercent = formatEdgeRatePercent(rawRate);
+    out.push({
+      cleanText,
+      shortName,
+      xmlLang,
+      ratePercent,
+      singleCacheInput: `${shortName}::${ratePercent}::${cleanText}`,
+    });
+    if (out.length >= EDGE_MAX_SEGMENTS) break;
+  }
+  return out;
+}
+
+export function buildMultiTtsCacheInput(
+  segments: readonly NormalizedTtsSegment[],
+  gapMs: number
+): string {
+  const cleanGap = normalizeTtsGapMs(gapMs);
+  if (segments.length === 1) return segments[0].singleCacheInput;
+  return `multi::${cleanGap}::${segments.map((s) => s.singleCacheInput).join('||')}`;
+}
+
+export function orderEdgeEndpointsForLang(
+  endpoints: readonly EdgeEndpointConfig[],
+  xmlLang: string
+): EdgeEndpointConfig[] {
+  if (xmlLang.toLowerCase().startsWith('zh')) {
+    const secondary = endpoints.filter((e) => e.id === 'secondary_msedgeservices');
+    const rest = endpoints.filter((e) => e.id !== 'secondary_msedgeservices');
+    return [...secondary, ...rest];
+  }
+  return [...endpoints];
+}

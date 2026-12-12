@@ -190,6 +190,8 @@ test('resolveVoicePreference & normalizeVoicePreference handle system, curated r
 
 test('AI Neural voice catalog provides all 6 US/UK/Mandarin roles regardless of local device voices', () => {
   assert.equal(DEFAULT_VOICE_ENGINE, 'ai');
+  assert.equal(DEFAULT_EN_VOICE_ROLE, 'en_gb_male');
+  assert.equal(DEFAULT_ZH_VOICE_ROLE, 'zh_tw_male');
   assert.equal(normalizeVoiceEngineMode(null), 'ai');
   assert.equal(normalizeVoiceEngineMode('local'), 'local');
 

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_EN_SPEECH_RATE,
+  DEFAULT_PAUSE_GAP,
   DEFAULT_READING_FONT_SCALE,
   DEFAULT_ZH_SPEECH_RATE,
   EN_SPEECH_RATE_PRESETS,
@@ -11,6 +12,7 @@ import {
   getEffectiveSpeechRate,
   getLoopModeInfo,
   getLyricsTypographyClasses,
+  normalizePauseGap,
   normalizeReadingFontScale,
   normalizeSpeechRate,
 } from '../src/lib/speechRate.ts';
@@ -25,6 +27,16 @@ test('normalizeSpeechRate snaps to approved EN/ZH presets and defaults safely', 
   assert.equal(normalizeSpeechRate('en-US', '1.15'), 1.15);
   assert.equal(normalizeSpeechRate('zh-TW', '1.75'), 1.75);
   assert.equal(normalizeSpeechRate('zh-TW', 9.9), 2);
+});
+
+test('normalizePauseGap defaults cleanly to 0.9s and clamps bounds', () => {
+  assert.equal(DEFAULT_PAUSE_GAP, 0.9);
+  assert.equal(normalizePauseGap(null), 0.9);
+  assert.equal(normalizePauseGap(''), 0.9);
+  assert.equal(normalizePauseGap('bad'), 0.9);
+  assert.equal(normalizePauseGap('0.9'), 0.9);
+  assert.equal(normalizePauseGap(0), 0.2);
+  assert.equal(normalizePauseGap(5.5), 4.0);
 });
 
 test('getEffectiveSpeechRate splits EN vs ZH and honors explicit override', () => {

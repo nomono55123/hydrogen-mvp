@@ -2,9 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   TTS_COOLDOWN_MS,
+  TTS_REQUEST_TIMEOUT_MS,
   TtsBlobLruCache,
   TtsCircuitBreaker,
+  TtsFetchQueue,
+  buildMultiTtsCacheKey,
+  buildTtsCacheKey,
   fetchEdgeTtsBlob,
+  fetchMultiEdgeTtsBlob,
   getSilentWavDataUrl,
   playTtsBlobOnSharedAudio,
   unlockSharedTtsAudioSync,
@@ -13,6 +18,7 @@ import {
   isKeepAliveWarm,
   setBackgroundAudioKeepAlive,
 } from '../src/lib/ttsPlayer.ts';
+import { MP3_24KHZ_48KBPS_FRAME_BYTES } from '../src/lib/mp3PreRoll.ts';
 
 test('TtsCircuitBreaker trips after consecutive failures, cools down, and resets on success', () => {
   const breaker = new TtsCircuitBreaker(2, 60_000);
@@ -53,10 +59,43 @@ test('TtsBlobLruCache maintains capacity and promotes recently accessed items', 
   assert.equal(cache.has('k3'), true);
 });
 
+test('TtsFetchQueue serializes requests and promotes high priority ahead of low priority', async () => {
+  const queue = new TtsFetchQueue(1);
+  const order: string[] = [];
+
+  const p1 = queue.enqueue('low', async () => {
+    order.push('low-1-start');
+    await new Promise((r) => setTimeout(r, 25));
+    order.push('low-1-end');
+    return 1;
+  });
+  const p2 = queue.enqueue('low', async () => {
+    order.push('low-2');
+    return 2;
+  });
+  const p3 = queue.enqueue('high', async () => {
+    order.push('high-urgent');
+    return 3;
+  });
+  const abortCtrl = new AbortController();
+  const p4 = queue.enqueue('low', async () => {
+    order.push('aborted-should-not-run');
+    return 4;
+  }, abortCtrl.signal);
+  const p4Assertion = assert.rejects(() => p4);
+  abortCtrl.abort();
+
+  assert.deepEqual(await Promise.all([p1, p2, p3]), [1, 2, 3]);
+  await p4Assertion;
+  assert.deepEqual(order, ['low-1-start', 'low-1-end', 'high-urgent', 'low-2']);
+});
+
 test('fetchEdgeTtsBlob caches audio, deduplicates concurrent fetches, and fast-trips on HTML/404', async () => {
+  assert.ok(TTS_REQUEST_TIMEOUT_MS >= 9500);
   const cache = new TtsBlobLruCache(10);
   const breaker = new TtsCircuitBreaker(2, 60_000);
   const inFlight = new Map<string, Promise<Blob>>();
+  const queue = new TtsFetchQueue(1);
   let fetchCalls = 0;
 
   const mp3Payload = new Uint8Array(128).fill(0x55);
@@ -73,21 +112,23 @@ test('fetchEdgeTtsBlob caches audio, deduplicates concurrent fetches, and fast-t
   const [r1, r2] = await Promise.all([
     fetchEdgeTtsBlob({
       text: 'authorize',
-      voice: 'en-US-AvaMultilingualNeural',
+      voice: 'en-GB-RyanNeural',
       rate: 0.75,
       fetchImpl: mockFetch,
       cache,
       breaker,
       inFlightMap: inFlight,
+      queue,
     }),
     fetchEdgeTtsBlob({
       text: 'authorize',
-      voice: 'en-US-AvaMultilingualNeural',
+      voice: 'en-GB-RyanNeural',
       rate: 0.75,
       fetchImpl: mockFetch,
       cache,
       breaker,
       inFlightMap: inFlight,
+      queue,
     }),
   ]);
   assert.equal(fetchCalls, 1);
@@ -97,17 +138,18 @@ test('fetchEdgeTtsBlob caches audio, deduplicates concurrent fetches, and fast-t
   // Subsequent request hits memory LRU cache with 0 network calls
   const r3 = await fetchEdgeTtsBlob({
     text: 'authorize',
-    voice: 'en-US-AvaMultilingualNeural',
+    voice: 'en-GB-RyanNeural',
     rate: 0.75,
     fetchImpl: mockFetch,
     cache,
     breaker,
     inFlightMap: inFlight,
+    queue,
   });
   assert.equal(fetchCalls, 1);
   assert.equal(r3.fromCache, true);
 
-  // 404/HTML fallback fast-trips breaker in 1 attempt
+  // 404/HTML fallback fast-trips breaker in 1 attempt without retrying
   const htmlDevFetch = (async () =>
     new Response('<!doctype html>', {
       status: 404,
@@ -117,15 +159,161 @@ test('fetchEdgeTtsBlob caches audio, deduplicates concurrent fetches, and fast-t
   await assert.rejects(() =>
     fetchEdgeTtsBlob({
       text: 'uncached sentence',
-      voice: 'en-US-AvaMultilingualNeural',
+      voice: 'en-GB-RyanNeural',
       rate: 1.0,
       fetchImpl: htmlDevFetch,
       cache,
       breaker,
       inFlightMap: inFlight,
+      queue,
     })
   );
   assert.equal(breaker.isOpen(), true);
+});
+
+test('fetchEdgeTtsBlob retries transient foreground 502 once and never lets prefetch 502 trip breaker', async () => {
+  const cache = new TtsBlobLruCache(10);
+  const breaker = new TtsCircuitBreaker(2, 60_000);
+  const inFlight = new Map<string, Promise<Blob>>();
+  const queue = new TtsFetchQueue(1);
+
+  // Prefetch 502s do not retry and never trip the circuit breaker
+  let prefetchAttempts = 0;
+  const prefetch502 = (async () => {
+    prefetchAttempts += 1;
+    return new Response('upstream busy', { status: 502 });
+  }) as unknown as typeof fetch;
+
+  for (let i = 0; i < 4; i += 1) {
+    await assert.rejects(() =>
+      fetchEdgeTtsBlob({
+        text: `prefetch-${i}`,
+        voice: 'zh-TW-YunJheNeural',
+        rate: 1.5,
+        fetchImpl: prefetch502,
+        cache,
+        breaker,
+        inFlightMap: inFlight,
+        queue,
+        isPrefetch: true,
+      })
+    );
+  }
+  assert.equal(prefetchAttempts, 4);
+  assert.equal(breaker.isOpen(), false);
+
+  // Foreground retries transient 502 once and succeeds cleanly on attempt 2
+  let fgAttempts = 0;
+  const fgRecoverFetch = (async () => {
+    fgAttempts += 1;
+    if (fgAttempts === 1) {
+      return new Response('temporary 502', { status: 502 });
+    }
+    return new Response(new Uint8Array(128).fill(0x22), {
+      status: 200,
+      headers: { 'Content-Type': 'audio/mpeg' },
+    });
+  }) as unknown as typeof fetch;
+
+  const recovered = await fetchEdgeTtsBlob({
+    text: 'recover test',
+    voice: 'en-GB-RyanNeural',
+    rate: 0.85,
+    fetchImpl: fgRecoverFetch,
+    cache,
+    breaker,
+    inFlightMap: inFlight,
+    queue,
+  });
+  assert.equal(fgAttempts, 2);
+  assert.equal(recovered.blob.size, 128);
+  assert.equal(breaker.isOpen(), false);
+});
+
+test('fetchMultiEdgeTtsBlob sends single POST merge request and stitches cached singles locally', async () => {
+  const cache = new TtsBlobLruCache(10);
+  const breaker = new TtsCircuitBreaker(2, 60_000);
+  const inFlight = new Map<string, Promise<Blob>>();
+  const queue = new TtsFetchQueue(1);
+  const requests: Array<{ url: string; method: string; body: string }> = [];
+
+  const edgeChunk = new Uint8Array(MP3_24KHZ_48KBPS_FRAME_BYTES);
+  edgeChunk.set([0xff, 0xf3, 0x64, 0xc4, 0x77, 0x88], 0);
+
+  const mockFetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    requests.push({
+      url: String(url),
+      method: init?.method || 'GET',
+      body: typeof init?.body === 'string' ? init.body : '',
+    });
+    return new Response(edgeChunk, {
+      status: 200,
+      headers: { 'Content-Type': 'audio/mpeg' },
+    });
+  }) as unknown as typeof fetch;
+
+  const segments = [
+    { text: 'Good morning.', voice: 'en-GB-RyanNeural', rate: 0.85 },
+    { text: '早安。', voice: 'zh-TW-YunJheNeural', rate: 1.5 },
+  ];
+
+  const first = await fetchMultiEdgeTtsBlob({
+    segments,
+    gapMs: 450,
+    fetchImpl: mockFetch,
+    cache,
+    breaker,
+    inFlightMap: inFlight,
+    queue,
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/tts');
+  assert.equal(requests[0].method, 'POST');
+  const parsedBody = JSON.parse(requests[0].body);
+  assert.equal(parsedBody.gapMs, 450);
+  assert.deepEqual(parsedBody.segments, [
+    { text: 'Good morning.', voice: 'en-GB-RyanNeural', rate: '-15%' },
+    { text: '早安。', voice: 'zh-TW-YunJheNeural', rate: '+50%' },
+  ]);
+  assert.equal(first.fromCache, false);
+
+  // Second request hits combined LRU cache with 0 network calls
+  const second = await fetchMultiEdgeTtsBlob({
+    segments,
+    gapMs: 450,
+    fetchImpl: mockFetch,
+    cache,
+    breaker,
+    inFlightMap: inFlight,
+    queue,
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(second.fromCache, true);
+  assert.equal(buildMultiTtsCacheKey(segments, 450).startsWith('multi::450::'), true);
+
+  // If both individual segments were cached locally first (e.g. from single-language mode), stitch locally with 0 fetches
+  const segA = new Uint8Array(MP3_24KHZ_48KBPS_FRAME_BYTES);
+  segA.set([0xff, 0xf3, 0x64, 0xc4, 0x01, 0x02], 0);
+  const segB = new Uint8Array(MP3_24KHZ_48KBPS_FRAME_BYTES);
+  segB.set([0xff, 0xf3, 0x64, 0xc4, 0x03, 0x04], 0);
+  cache.set(buildTtsCacheKey('Part A', 'en-GB-RyanNeural', 0.85), new Blob([segA], { type: 'audio/mpeg' }));
+  cache.set(buildTtsCacheKey('Part B', 'zh-TW-YunJheNeural', 1.5), new Blob([segB], { type: 'audio/mpeg' }));
+
+  const localStitched = await fetchMultiEdgeTtsBlob({
+    segments: [
+      { text: 'Part A', voice: 'en-GB-RyanNeural', rate: 0.85 },
+      { text: 'Part B', voice: 'zh-TW-YunJheNeural', rate: 1.5 },
+    ],
+    gapMs: 450,
+    fetchImpl: mockFetch,
+    cache,
+    breaker,
+    inFlightMap: inFlight,
+    queue,
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(localStitched.fromCache, true);
+  assert.equal(localStitched.blob.size, 21 * MP3_24KHZ_48KBPS_FRAME_BYTES); // 1 + 19 silent + 1 frames
 });
 
 test('getSilentWavDataUrl, unlockSharedTtsAudioSync, playTtsBlobOnSharedAudio (preRollMs + stale onended guard), and keep-alive work cleanly', async () => {
